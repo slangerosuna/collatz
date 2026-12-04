@@ -11,7 +11,7 @@ use std::{
     time::Instant,
 };
 
-const HELP: &str = "Collatz candidate search (certified product bounds)
+const HELP: &str = "Collatz candidate search (certified product bounds + Hercher exclusion)
 
   cargo run --release -- --benchmark --backend cpu --count 10000000
   cargo run --release -- --benchmark --backend gpu --count 10000000
@@ -28,16 +28,18 @@ Options:
   --benchmark            compare scalar, parallel CPU and selected GPU results;
                          includes GPU transfers, excludes GPU initialization;
                          never changes result or checkpoint files
-  --checkpoint PATH      versioned search checkpoint [highest_ones_v2]
-  --output PATH          append candidate records [found_possibilities_v2]
+  --checkpoint PATH      versioned search checkpoint [highest_ones_v3]
+  --output PATH          append candidate records [found_possibilities_v3]
   --no-checkpoint        disable checkpoint reading and writing; requires --start
   --help                 show this help
 
-Without --start, resume a compatible v2 checkpoint, or start at 1 if absent.
+Without --start, resume a compatible v3 checkpoint, or start at 1 if absent.
 Benchmarks default to shortcut length 17087915 and do not read checkpoints.
 The zero-count range is derived automatically from the cycle product identity.
 All runs are bounded by --count. Survivors are necessary-condition candidates.
-Old checkpoints used incorrect mathematics and cannot establish search coverage.
+With M >= 3*2^69, Hercher excludes ones <= 137500000000.
+M is assumed to be a verified convergence floor when applying this exclusion.
+Earlier checkpoint versions require a fresh v3 search.
 ";
 
 struct Options {
@@ -64,8 +66,8 @@ impl Options {
             threads: None,
             batch: 262144,
             benchmark: false,
-            checkpoint: "highest_ones_v2".into(),
-            output: "found_possibilities_v2".into(),
+            checkpoint: "highest_ones_v3".into(),
+            output: "found_possibilities_v3".into(),
             no_checkpoint: false,
         };
         let mut args = std::env::args().skip(1);
@@ -158,7 +160,7 @@ impl Options {
             .zeroes
             .map_or("auto".to_owned(), |(a, b)| format!("{a}:{b}"));
         format!(
-            "collatz-product-v2\nmin_element={}\nzeroes={}\nlast_completed=",
+            "collatz-product-hercher-v3\nmin_element={}\nzeroes={}\nlast_completed=",
             self.min_element, zeroes
         )
     }
@@ -287,7 +289,14 @@ fn search(o: &Options, start: u64, backend: &Backend, bounds: &math::Bounds) -> 
     let now = Instant::now();
     let mut last_progress = Instant::now();
     let mut found = 0u64;
-    let mut done = 0u64;
+    // Skip in O(1), without shifting the requested [start, last] range.
+    let mut done = bounds
+        .first_possible_ones()
+        .saturating_sub(start)
+        .min(o.count);
+    if done > 0 {
+        eprintln!("Hercher exclusion: skipped {done} odd-step counts");
+    }
     while done < o.count {
         // Parallelize the actual mathematical search across ones counts. Most
         // automatic windows are empty, so this is the principal CPU workload.
@@ -341,7 +350,7 @@ fn search(o: &Options, start: u64, backend: &Backend, bounds: &math::Bounds) -> 
                 }
             }
             // Persist only completed rows, after all their results are durable.
-            if ones == last || last_progress.elapsed().as_secs() >= 5 {
+            if ones != last && last_progress.elapsed().as_secs() >= 5 {
                 writer.flush()?;
                 writer.get_ref().sync_all()?;
                 if !o.no_checkpoint {
@@ -356,6 +365,16 @@ fn search(o: &Options, start: u64, backend: &Backend, bounds: &math::Bounds) -> 
         }
         done += rows as u64;
     }
+    // Also finalize ranges covered entirely by the published exclusion.
+    writer.flush()?;
+    writer.get_ref().sync_all()?;
+    if !o.no_checkpoint {
+        checkpoint(&o.checkpoint, &format!("{}{last}", o.checkpoint_header()))?;
+    }
+    eprintln!(
+        "completed ones={last}; candidates={found}; elapsed={:.2}s",
+        now.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 

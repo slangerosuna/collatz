@@ -11,6 +11,10 @@ use num_bigint::BigUint;
 use std::ops::RangeInclusive;
 
 pub const DEFAULT_MIN_ELEMENT: u128 = 1 << 71;
+// Hercher (2023), Corollary 29: X_0 >= 3*2^69 implies K > 1.375*10^11.
+// https://cs.uwaterloo.ca/journals/JIS/VOL26/Hercher/hercher5.pdf (p. 20)
+pub const HERCHER_VERIFICATION_BOUND: u128 = 3 << 69;
+pub const HERCHER_EXCLUDED_ONES: u64 = 137_500_000_000;
 const PRECISION: usize = 256;
 
 #[derive(Clone)]
@@ -84,10 +88,23 @@ impl Bounds {
         self.min_element >= 1u128 << 40
     }
 
+    /// First odd-step count not excluded by the published verification-based
+    /// bound. M is assumed to be a verified convergence floor for this rule.
+    pub fn first_possible_ones(&self) -> u64 {
+        if self.min_element >= HERCHER_VERIFICATION_BOUND {
+            HERCHER_EXCLUDED_ONES + 1
+        } else {
+            1
+        }
+    }
+
     /// A conservative inclusive enclosure of the automatic zero-count window.
     /// Final classification removes any extra endpoint introduced by rounding.
     pub fn zeroes(&self, ones: u64) -> Result<Option<RangeInclusive<u64>>> {
         ensure!(ones > 0, "ones must be positive");
+        if ones < self.first_possible_ones() {
+            return Ok(None);
+        }
         let first = (&self.ln3.lo * ones) / &self.ln2.hi + 1u32;
         let last = ((&self.ln3.hi + &self.correction.hi) * ones) / &self.ln2.lo;
         ensure!(
@@ -101,7 +118,7 @@ impl Bounds {
     }
 
     fn decide(&self, ones: u64, zeroes: u64) -> Decision {
-        if ones == 0 {
+        if ones < self.first_possible_ones() {
             return Decision::Excluded;
         }
         // Exact equality at M=1: (3+1/M)^n = 2^(2n). Strict m>M excludes it.
@@ -187,17 +204,13 @@ mod tests {
     #[test]
     fn known_convergents_and_correct_length_convention() {
         let bounds = Bounds::new(DEFAULT_MIN_ELEMENT);
-        for (n, z, upper) in [
-            (72_057_431_991, 114_208_327_604, "4358487209795430953242"),
-            (137_528_045_312, 217_976_794_617, "51012555828807148352152"),
-        ] {
-            assert_eq!(bounds.zeroes(n).unwrap(), Some(z..=z));
-            assert_eq!(bounds.candidate(n, z).unwrap().unwrap().to_string(), upper);
-            assert!(crate::membership::valid(z));
-            assert!(!crate::membership::valid(n + z));
-            assert!(bounds.candidate(n, z - 1).unwrap().is_none());
-            assert!(bounds.candidate(n, z + 1).unwrap().is_none());
-        }
+        let (n, z, upper) = (137_528_045_312, 217_976_794_617, "51012555828807148352152");
+        assert_eq!(bounds.zeroes(n).unwrap(), Some(z..=z));
+        assert_eq!(bounds.candidate(n, z).unwrap().unwrap().to_string(), upper);
+        assert!(crate::membership::valid(z));
+        assert!(!crate::membership::valid(n + z));
+        assert!(bounds.candidate(n, z - 1).unwrap().is_none());
+        assert!(bounds.candidate(n, z + 1).unwrap().is_none());
         assert!(bounds.candidate(190_537, 301_994).unwrap().is_none());
         assert!(bounds.candidate(10_781_274, 17_087_915).unwrap().is_none());
         assert!(bounds.zeroes(1).unwrap().is_none());
@@ -205,15 +218,48 @@ mod tests {
     }
 
     #[test]
+    fn hercher_exclusion_respects_verification_and_odd_step_boundaries() {
+        let (n, z) = (72_057_431_991, 114_208_327_604);
+        let weaker = Bounds::new(HERCHER_VERIFICATION_BOUND - 1);
+        assert_eq!(weaker.first_possible_ones(), 1);
+        assert_eq!(weaker.zeroes(n).unwrap(), Some(z..=z));
+        assert_eq!(
+            weaker.candidate(n, z).unwrap().unwrap().to_string(),
+            "4358487209795430953242"
+        );
+        for m in [
+            HERCHER_VERIFICATION_BOUND,
+            HERCHER_VERIFICATION_BOUND + 1,
+            DEFAULT_MIN_ELEMENT,
+        ] {
+            let bounds = Bounds::new(m);
+            assert_eq!(bounds.first_possible_ones(), HERCHER_EXCLUDED_ONES + 1);
+            assert!(bounds.zeroes(n).unwrap().is_none());
+            assert!(bounds.candidate(n, z).unwrap().is_none());
+            for n in [HERCHER_EXCLUDED_ONES - 1, HERCHER_EXCLUDED_ONES] {
+                assert!(bounds.zeroes(n).unwrap().is_none());
+                assert!(matches!(bounds.decide(n, z), Decision::Excluded));
+            }
+            // At coarse precision, product arithmetic needs refinement. This
+            // distinguishes the first allowed count from an early exclusion.
+            let coarse = Bounds::with_precision(m, 32);
+            assert!(matches!(
+                coarse.decide(HERCHER_EXCLUDED_ONES + 1, 217_932_343_851),
+                Decision::Refine
+            ));
+        }
+    }
+
+    #[test]
     fn precision_refinement_and_equality_are_safe() {
         let coarse = Bounds::with_precision(DEFAULT_MIN_ELEMENT, 32);
         assert!(matches!(
-            coarse.decide(72_057_431_991, 114_208_327_604),
+            coarse.decide(137_528_045_312, 217_976_794_617),
             Decision::Refine
         ));
         assert!(
             coarse
-                .candidate(72_057_431_991, 114_208_327_604)
+                .candidate(137_528_045_312, 217_976_794_617)
                 .unwrap()
                 .is_some()
         );
